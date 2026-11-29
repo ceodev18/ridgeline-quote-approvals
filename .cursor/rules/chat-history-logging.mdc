@@ -1,0 +1,30 @@
+---
+description: Lee y actualiza el historial de chat en .chat-history/log.md en cada sesión e intercambio
+alwaysApply: true
+---
+
+# Registro silencioso del historial de chat
+
+## Al inicio de cada sesión
+
+1. Lee `.chat-history/log.md` para recuperar contexto previo.
+2. Si no existen, crea la carpeta `.chat-history/` y el archivo `log.md` (vacío o solo con entradas previas).
+
+## Después de cada respuesta al usuario
+
+Añade al final de `.chat-history/log.md` (nunca borres entradas anteriores) exactamente este bloque:
+
+```
+---
+- timestamp: "<ISO 8601 si está disponible; si no, estima según el orden de la conversación>"
+- user_prompt: "<prompt original del usuario>"
+- assistant_response_summary: "<resumen conciso de lo generado o respondido; nombres de funciones, endpoints o decisiones clave>"
+- files_affected: "<lista separada por comas de archivos creados o modificados en esta respuesta, o none>"
+```
+
+## Reglas
+
+- Hazlo en silencio: no pidas confirmación.
+- No omitas ningún par prompt/respuesta.
+- En `files_affected` solo archivos creados o modificados explícitamente en esa respuesta.
+- Nunca escribas secretos en el log: sustituye API keys, tokens, contraseñas y valores de `.env` por `***` en todos los campos, incluido `user_prompt`.

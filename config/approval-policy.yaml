@@ -1,0 +1,11 @@
+version: 1
+thresholds:
+  confidence_floor: 0.85
+  stock_staleness_hours: 24
+  reporting_staleness_hours: 36
+  effective_discount_regional_above: 0.15
+  effective_discount_vp_above: 0.25
+  net_total_regional_threshold: 25000
+  duplicate_window_hours: 24
+routing:
+  specialist_always_required: true

@@ -1,0 +1,211 @@
+# Ridgeline Quote Approvals — Project Rules (FDE Challenge)
+
+## Mission
+
+Build a **Quote Approval Platform** that ingests draft quotes, enriches them with reporting DB pricing and live stock, applies Ridgeline policy from `data-pack_platform/approval_rules.md` as **configurable rules**, routes human approvals, and maintains a complete audit trail.
+
+**Hard constraints**
+- **Never modify** `data-pack_platform/` (read-only fixture root).
+- **No writes** to SAP or the reporting database export; treat `reporting_db/` as read-only input.
+- **Reference clock** for policy, staleness, and duplicates: **2026-10-12 09:30 America/Chicago** (configurable via env for tests).
+
+## Repository Layout (target — not implemented yet)
+
+```
+/
+  .cursorrules
+  data-pack_platform/          # READ ONLY — do not edit
+  apps/
+    api/                       # HTTP API + workers (NestJS or Fastify)
+    web/                       # optional specialist/approver UI
+  packages/
+    domain/                    # entities, value objects, policy rules (pure TS)
+    application/               # use cases, orchestration
+    infrastructure/            # CSV repos, stock HTTP client, SQLite/PG persistence
+    shared/                    # types, money, dates (Luxon), errors
+  config/
+    approval-policy.yaml       # mirrors approval_rules.md; versioned
+  tests/
+    unit/
+    integration/
+    fixtures/                  # copies/symlinks to data-pack paths in CI only
+```
+
+Prefer **pnpm workspaces** + **TypeScript 5.x** strict. Single deployable API first; UI optional.
+
+## Architecture
+
+### Style
+
+- **Hexagonal / ports & adapters**: domain has zero imports from HTTP, FS, or DB drivers.
+- **Use-case driven**: one class/function per workflow (`IngestDraft`, `BuildApprovalRequest`, `RecordDecision`, etc.).
+- **Policy as data**: thresholds (15%, 25%, $25k), confidence floor (0.85), staleness windows (24h stock, 36h export) live in config, not scattered literals.
+- **Idempotent ingestion**: `draft_id` is the idempotency key; duplicates by `rfq_id` + line fingerprint within 24h reject second approval request (rule 11).
+
+### Core workflows
+
+1. **Ingest draft** → validate schema → persist raw draft → enqueue enrichment.
+2. **Enrich** → load customer/product/contract from reporting snapshot → resolve line unit prices → call stock API (batch) → compute flags (expired contract, low confidence, OOS, stale stock/export).
+3. **Price & totals** → per-line base (contract if valid today else list) → apply header `proposed_discount_pct` → compute `effective_discount` vs list-only subtotal.
+4. **Route** → specialist queue if any pre-routing flag; else compute approver chain (specialist always signs off before send; additional approvers per tier table).
+5. **Human actions** → specialist edits (price/qty/part/substitute/backorder/remove) require explicit approval + audit before/after.
+6. **Complete** → mark quote approved for send (out of scope: SAP push).
+
+### External systems
+
+| System | Role | Integration |
+|--------|------|-------------|
+| `reporting_db/*.csv` | Products, customers, contracts, approvers | Loader at startup + optional periodic reload; expose `exported_at` from `export_metadata.json` |
+| Stock API | Warehouse quantities | HTTP client to `STOCK_API_BASE_URL` (local: `mock_stock_api.py`) |
+| App DB | Drafts, approval requests, audit | SQLite (dev) / PostgreSQL (prod) — **writable only here** |
+
+### Proposed HTTP API (sketch)
+
+- `POST /v1/drafts` — ingest (body or file upload)
+- `GET /v1/approval-requests` — list/filter by status, assignee
+- `GET /v1/approval-requests/:id` — detail with lines, flags, computed totals, required approvers
+- `POST /v1/approval-requests/:id/decisions` — approve/reject/request-changes with optional field patches
+- `GET /v1/audit/:approvalRequestId` — append-only event stream
+- `GET /health`, `GET /ready` — readiness includes reporting snapshot age + stock API health
+
+Use **problem+json** or consistent `{ error, code, details }` errors.
+
+## Domain Model (summary)
+
+### Draft quote (input — `draft_quotes.json`)
+
+- `draft_id`, `rfq_id`, `customer_id`, `created_at`, `prepared_by`, `proposed_discount_pct`, `lines[]`
+- Line: `line`, `part_number`, `description`, `quantity`, `unit`, `extraction_confidence`
+
+### Reporting snapshot (read-only)
+
+- **products**: `part_number`, `description`, `category`, `unit`, `list_price`, `status`, `replaced_by`, `primary_warehouse`
+- **customers**: `customer_id`, `name`, `region`, `pricing_tier`
+- **contract_prices**: `customer_id`, `part_number`, `contract_price`, `valid_from`, `valid_to`
+- **approvers**: `approver_id`, `name`, `role`, `region`, `backup_approver_id`, `out_of_office_from`, `out_of_office_to`
+- **export_metadata**: `exported_at` (staleness vs 36h rule)
+
+### Stock (Stock API)
+
+- Per part: `part_number`, `warehouses` map (DAL, PHX, ATL), `as_of` ISO timestamp
+- Batch: `items[]`, `not_found[]`
+
+### Application aggregates (to implement)
+
+- **ApprovalRequest** — links draft, enrichment snapshot, status, assignees, tier, flags
+- **QuotedLine** — resolved pricing, stock summary, specialist flags
+- **ApprovalDecision** — actor, outcome, optional patches
+- **AuditEvent** — immutable: who, what, when, field-level before/after
+
+### Money & dates
+
+- Use **decimal** library or integer cents — **no floating point** for money.
+- All instants in **UTC storage**; display/policy in **America/Chicago**.
+- Contract validity: inclusive `valid_from` / `valid_to` on reference date.
+
+### Effective discount (rule 6)
+
+```
+effective_discount = 1 - (quote_net_total / quote_list_total)
+```
+
+- `quote_list_total` = Σ (`list_price` × qty) for all lines (list price from products).
+- `quote_net_total` = Σ (resolved line unit price × qty) × (1 − `proposed_discount_pct`/100).
+
+### Approval tiers (after specialist review — rule 7)
+
+Evaluate **highest applicable tier** (VP supersedes regional):
+
+| Condition | Additional approver (beyond specialist final sign-off) |
+|-----------|--------------------------------------------------------|
+| effective ≤ 15% **and** net < $25,000 | None (specialist only) |
+| effective > 15% and ≤ 25% **or** net ≥ $25,000 | Regional manager for customer `region` |
+| effective > 25% | VP Sales (`role=vp_sales`) |
+
+**Out of office**: if primary absent on reference date, use `backup_approver_id` from `approvers.csv`.
+
+### Pre-routing specialist flags (rules 8–10)
+
+- Any line `extraction_confidence` < 0.85
+- Part **not found** in stock API, or **zero stock in all warehouses**
+- Stock `as_of` older than 24h, or reporting `exported_at` older than 36h
+
+### Duplicates (rule 11)
+
+Same `rfq_id` and **equivalent line set** (part_number, quantity, unit) as another draft received within 24h → do not create a second approval request (log audit: duplicate rejected). Sample: `DQ-24102` / `DQ-24110` share `RFQ-1010`.
+
+## Stock API Client Requirements
+
+- Base URL from env; default `http://localhost:8080`
+- Endpoints: `GET /v1/health`, `GET /v1/stock/{part}`, `GET /v1/stock?part_numbers=...` (max 50 — chunk batches)
+- **503**: honor `retry_after_seconds`; exponential backoff + jitter; cap attempts; surface degraded state to specialist flags if exhausted
+- **404 / not_found**: line flag — specialist resolves
+- **Latency**: timeout > mock default (150ms); parallel batch fetches
+- Dev: `MOCK_FAILURE_RATE=0` acceptable locally; integration tests must cover retry behavior
+
+## TypeScript Standards
+
+- `"strict": true`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes` where practical
+- **ESM**; Node 20 LTS target
+- Explicit return types on public APIs; `unknown` + narrowing at boundaries (CSV, HTTP JSON)
+- **Zod** (or valibot) for runtime validation of drafts and API DTOs
+- No `any`; use discriminated unions for approval states and audit event types
+- Barrel exports sparingly; prefer direct imports in domain
+- Structured logging (**pino**): `traceId`, `draft_id`, `approval_request_id` on every log line
+
+## Testing Strategy
+
+| Layer | Tooling | Focus |
+|-------|---------|-------|
+| Domain / policy | Vitest | Pricing, effective discount, tier selection, OOO routing, duplicate fingerprint, staleness |
+| Application | Vitest + test doubles | Use cases with in-memory repos |
+| Stock client | Vitest + MSW or undici MockAgent | 503 retry, batching, not_found |
+| Reporting loader | Vitest | CSV parsing, contract validity on reference date |
+| API | Supertest or HTTP integration | Full flow with fixture data-pack paths |
+| Golden scenarios | Snapshot or table-driven | All 10 drafts in `draft_quotes.json` with expected flags/tiers documented |
+
+- **Coverage**: domain/policy ≥ 90%; overall meaningful branch coverage on rules engine
+- CI: `lint`, `typecheck`, `test`; run against unmodified `data-pack_platform/` paths via env `DATA_PACK_ROOT`
+- Freeze reference clock in tests: `POLICY_NOW=2026-10-12T09:30:00-05:00`
+
+## Security
+
+- Treat drafts and approver data as **internal business data**; no secrets in repo
+- API auth: API keys or JWT (challenge scope: document interface; implement middleware early)
+- **Authorization**: role-based — specialist vs regional vs VP; enforce server-side on every decision endpoint
+- Validate and size-limit uploads; reject unexpected fields on ingest
+- Sanitize logs (no full PII dumps in production)
+- Dependencies: lockfile committed; periodic audit (`pnpm audit`)
+
+## Auditability (rule 12 — non-negotiable)
+
+- **Append-only** `audit_events` table; no updates/deletes
+- Every state transition and field edit: `actor_id`, `action`, `timestamp`, `entity`, `before`, `after` (JSON diff)
+- Price changes require linked decision id and approver identity
+- Duplicate rejections and automatic tier assignments must emit audit records
+- Expose read API for auditors; optional export JSON Lines
+
+## Reliability & Operations
+
+- **Health**: `/health` liveness; `/ready` checks DB + reporting snapshot loaded + stock API reachable (best-effort)
+- **Retries** only on idempotent reads (stock); ingestion uses `draft_id` deduplication
+- **Graceful degradation**: if stock down, flag all lines stale/unverified — block auto-routing to non-specialist paths
+- Rate-limit outbound stock calls; cache stock responses briefly (key: part_number + `as_of`) within a single enrichment pass
+- Config via env: `DATA_PACK_ROOT`, `REPORTING_DB_PATH`, `STOCK_API_BASE_URL`, `POLICY_NOW`, `DATABASE_URL`
+
+## Implementation Order (when asked to build)
+
+1. Domain types + policy engine + tests (fixtures from data pack)
+2. Reporting CSV repository + export staleness
+3. Stock client with retries
+4. Persistence + audit log
+5. Ingest + enrich + route use cases
+6. HTTP API + OpenAPI
+7. Optional UI
+
+## Agent Instructions
+
+- Read `data-pack_platform/README.md`, `approval_rules.md`, `stock_api.md` before changing design
+- Do not edit files under `data-pack_platform/`
+- At session start, read `.chat-history/log.md` for prior context; append after each response per `.cursor/rules/chat-history-logging.mdc`
+- Prefer small PR-sized commits; match this document when implementing

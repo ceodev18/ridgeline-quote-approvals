@@ -1,0 +1,26 @@
+{
+  "name": "ridgeline-quote-approvals",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Ridgeline quote approval platform (FDE challenge)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean",
+    "test": "jest",
+    "test:coverage": "jest --coverage",
+    "typecheck": "tsc -b --pretty",
+    "start:api": "pnpm --filter @ridgeline/api start",
+    "generate:routing-results": "pnpm run build && node packages/application/dist/cli/generate-routing-results-main.js"
+  },
+  "devDependencies": {
+    "@types/jest": "^29.5.14",
+    "@types/node": "^22.10.1",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.2.5",
+    "typescript": "^5.7.2"
+  },
+  "packageManager": "pnpm@9.15.0+sha512.76e2379760a4328ec4415815bcd6628dee727af3779aaa4c914e3944156c4299921a89f976381ee107d41f12cfa4b66681ca9c718f0668fa0831ed4c6d8ba56c"
+}

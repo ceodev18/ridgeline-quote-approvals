@@ -1,0 +1,1 @@
+export const STOCK_API_BATCH_MAX = 50;
